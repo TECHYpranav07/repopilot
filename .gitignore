@@ -1,0 +1,67 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+env/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# IDEs and editors
+.idea/
+.project
+.pydevproject
+.settings/
+.vscode/
+
+# Local environment variables
+.env
+.env.local
+.env.*.local
+
+# pytest cache
+.pytest_cache/
+
+# Databases
+*.db
+*.sqlite3
+
+# Project specific storage and output
+output/
+storage/storyboards/*
+!storage/storyboards/.gitkeep
+storage/scripts/*
+!storage/scripts/.gitkeep
+storage/videos/*
+!storage/videos/.gitkeep
+storage/logs/*
+!storage/logs/.gitkeep
+
+# OS specific files
+DS_Store
+Thumbs.db
+desktop.ini
