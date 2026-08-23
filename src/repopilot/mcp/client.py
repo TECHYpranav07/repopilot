@@ -1,88 +1,88 @@
 """
-MCP Client implementation for RepoPilot.
-
-Provides:
-- FilesystemMCPClient: Client for the custom Filesystem MCP Server.
-- RepoPilotMCPClient: Unified client orchestrating both Filesystem MCP and GitHub MCP.
+RepoPilot MCP Client Orchestrator.
+Manages connections to:
+1. Custom Filesystem MCP Server
+2. Prebuilt GitHub MCP Server (@modelcontextprotocol/server-github)
+3. Prebuilt Slack MCP Server (@modelcontextprotocol/server-slack)
 """
 
-import sys
-import os
-import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from contextlib import AsyncExitStack
-
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import Tool
 
 from repopilot.mcp.github_client import GitHubMCPClient
+from repopilot.mcp.slack_client import SlackMCPClient
 
 logger = logging.getLogger("repopilot.mcp.client")
 
 
 class FilesystemMCPClient:
     """
-    Beginner-friendly MCP Client that manages a connection to the
-    Filesystem MCP server over stdio.
+    Client for interacting with the RepoPilot Filesystem MCP server over stdio.
     """
 
-    def __init__(
-        self,
-        workspace_path: str | Path = "./workspaces",
-        python_executable: Optional[str] = None,
-    ):
-        self.workspace_path = str(Path(workspace_path).resolve())
-        self.python_executable = python_executable or sys.executable
+    def __init__(self, workspace_path: str | Path = "./workspaces"):
+        self.workspace_path = Path(workspace_path).resolve()
         self._session: Optional[ClientSession] = None
-        self._exit_stack = AsyncExitStack()
+        self._stdio_context = None
+        self._read_stream = None
+        self._write_stream = None
 
     async def connect(self) -> None:
         """
-        Starts the Filesystem MCP Server subprocess and establishes the stdio session.
+        Launches the filesystem MCP server process via stdio and initializes the MCP session.
         """
-        if self._session is not None:
-            return  # Already connected
+        if self.is_connected:
+            return
 
-        env = os.environ.copy()
-        current_pythonpath = env.get("PYTHONPATH", "")
-        src_path = str(Path(__file__).resolve().parent.parent.parent)
-        env["PYTHONPATH"] = f"{src_path}{os.pathsep}{current_pythonpath}" if current_pythonpath else src_path
-
+        import sys
         server_params = StdioServerParameters(
-            command=self.python_executable,
+            command=sys.executable,
             args=[
                 "-m",
                 "repopilot.mcp.filesystem_server",
                 "--workspace",
-                self.workspace_path,
+                str(self.workspace_path),
             ],
-            env=env,
+            env=None,
         )
 
         logger.info("Connecting to Filesystem MCP Server at %s", self.workspace_path)
+        try:
+            self._stdio_context = stdio_client(server_params)
+            self._read_stream, self._write_stream = await self._stdio_context.__aenter__()
 
-        read_stream, write_stream = await self._exit_stack.enter_async_context(
-            stdio_client(server_params)
-        )
-        session = await self._exit_stack.enter_async_context(
-            ClientSession(read_stream, write_stream)
-        )
-        await session.initialize()
-        self._session = session
-        logger.info("Connected to Filesystem MCP Server successfully.")
+            self._session = ClientSession(self._read_stream, self._write_stream)
+            await self._session.__aenter__()
+            await self._session.initialize()
+            logger.info("Connected to Filesystem MCP Server successfully.")
+        except Exception as e:
+            logger.error("Failed to connect to Filesystem MCP Server: %s", str(e))
+            await self.disconnect()
+            raise
 
     async def disconnect(self) -> None:
-        """
-        Closes the MCP session and terminates the server subprocess.
-        """
-        if self._session is not None:
-            await self._exit_stack.aclose()
+        """Closes the MCP session and cleans up process streams."""
+        if self._session:
+            try:
+                await self._session.__aexit__(None, None, None)
+            except Exception:
+                pass
             self._session = None
-            self._exit_stack = AsyncExitStack()
-            logger.info("Disconnected from Filesystem MCP Server.")
+
+        if self._stdio_context:
+            try:
+                await self._stdio_context.__aexit__(None, None, None)
+            except Exception:
+                pass
+            self._stdio_context = None
+
+        self._read_stream = None
+        self._write_stream = None
+        logger.info("Disconnected from Filesystem MCP Server.")
 
     async def __aenter__(self):
         await self.connect()
@@ -97,9 +97,7 @@ class FilesystemMCPClient:
         return self._session is not None
 
     async def list_tools(self) -> List[Tool]:
-        """
-        Queries the MCP server for available tools via the `tools/list` protocol request.
-        """
+        """Queries the MCP server for available tools via tools/list."""
         if not self._session:
             raise RuntimeError("Client is not connected. Call connect() or use 'async with'.")
 
@@ -107,9 +105,7 @@ class FilesystemMCPClient:
         return response.tools
 
     async def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """
-        Executes a tool on the MCP server via the `tools/call` protocol request.
-        """
+        """Executes a tool on the MCP server via tools/call."""
         if not self._session:
             raise RuntimeError("Client is not connected. Call connect() or use 'async with'.")
 
@@ -118,24 +114,20 @@ class FilesystemMCPClient:
 
         response = await self._session.call_tool(name, args)
 
-        if hasattr(response, "structured_content") and response.structured_content:
-            if isinstance(response.structured_content, dict) and "result" in response.structured_content:
-                return response.structured_content["result"]
-            return response.structured_content
+        if getattr(response, "is_error", False):
+            err_text = response.content[0].text if response.content else "Unknown MCP error"
+            return {"error": err_text, "is_error": True}
 
         if response.content:
             first_item = response.content[0]
             if hasattr(first_item, "text"):
+                import json
                 try:
                     return json.loads(first_item.text)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, TypeError):
                     return {"text": first_item.text}
 
         return {}
-
-    # --------------------------------------------------------------------------
-    # Convenient Typed Helper Methods
-    # --------------------------------------------------------------------------
 
     async def list_files(
         self,
@@ -143,39 +135,44 @@ class FilesystemMCPClient:
         max_depth: int = 3,
         include_hidden: bool = False,
     ) -> Dict[str, Any]:
-        """Convenience method to call `list_files`."""
         return await self.call_tool(
             "list_files",
-            {"subpath": subpath, "max_depth": max_depth, "include_hidden": include_hidden},
+            {
+                "subpath": subpath,
+                "max_depth": max_depth,
+                "include_hidden": include_hidden,
+            },
         )
 
     async def read_file(
         self,
         file_path: str,
+        start: Optional[int] = None,
+        end: Optional[int] = None,
         start_line: Optional[int] = None,
         end_line: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Convenience method to call `read_file`."""
+        s = start if start is not None else start_line
+        e = end if end is not None else end_line
         args: Dict[str, Any] = {"file_path": file_path}
-        if start_line is not None:
-            args["start_line"] = start_line
-        if end_line is not None:
-            args["end_line"] = end_line
+        if s is not None:
+            args["start_line"] = s
+        if e is not None:
+            args["end_line"] = e
         return await self.call_tool("read_file", args)
 
     async def search_files(
         self,
         pattern: str,
-        subpath: str = "",
+        path: str = "",
         case_sensitive: bool = False,
         max_results: int = 50,
     ) -> Dict[str, Any]:
-        """Convenience method to call `search_files`."""
         return await self.call_tool(
             "search_files",
             {
                 "pattern": pattern,
-                "subpath": subpath,
+                "path": path,
                 "case_sensitive": case_sensitive,
                 "max_results": max_results,
             },
@@ -184,37 +181,45 @@ class FilesystemMCPClient:
 
 class RepoPilotMCPClient:
     """
-    Unified MCP Client orchestrator that manages both:
+    Unified MCP Client orchestrator that manages:
     1. Custom local Filesystem MCP Server
     2. Prebuilt official GitHub MCP Server
+    3. Prebuilt official Slack MCP Server (optional notification plane)
     """
 
     def __init__(
         self,
         workspace_path: str | Path = "./workspaces",
         github_token: Optional[str] = None,
+        slack_bot_token: Optional[str] = None,
+        slack_team_id: Optional[str] = None,
     ):
         self.filesystem = FilesystemMCPClient(workspace_path=workspace_path)
         self.github = GitHubMCPClient(github_token=github_token)
+        self.slack = SlackMCPClient(bot_token=slack_bot_token, team_id=slack_team_id)
 
     async def connect(self) -> None:
-        """Connects both Filesystem and GitHub MCP servers."""
+        """Connects all configured MCP servers."""
         await self.filesystem.connect()
         await self.github.connect()
+        if self.slack.is_configured:
+            await self.slack.connect()
 
     async def disconnect(self) -> None:
-        """Disconnects both MCP servers in reverse order."""
+        """Disconnects all MCP servers in reverse order."""
+        if self.slack.is_connected:
+            await self.slack.disconnect()
         await self.github.disconnect()
         await self.filesystem.disconnect()
 
     async def __aenter__(self):
-        await self.filesystem.connect()
-        await self.github.connect()
+        await self.connect()
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        # LIFO exit order: GitHub then Filesystem
         try:
+            if self.slack.is_connected:
+                await self.slack.disconnect()
             await self.github.disconnect()
         finally:
             await self.filesystem.disconnect()
@@ -223,33 +228,3 @@ class RepoPilotMCPClient:
 # Backward-compatible aliases
 MCPClient = FilesystemMCPClient
 UnifiedMCPClient = RepoPilotMCPClient
-
-
-if __name__ == "__main__":
-    import asyncio
-
-    async def demo():
-        print("=" * 60)
-        print("RepoPilot Unified MCP Client Demonstration")
-        print("=" * 60)
-
-        async with RepoPilotMCPClient(workspace_path=".") as client:
-            print("\n1. Connected to BOTH Filesystem MCP & GitHub MCP Servers!")
-
-            # Filesystem MCP Call
-            print("\n2. [Filesystem MCP] Calling 'list_files'...")
-            fs_res = await client.filesystem.list_files(subpath="src/repopilot", max_depth=1)
-            print(f"   Found {fs_res.get('total_entries')} entries in src/repopilot")
-
-            # GitHub MCP Call
-            print("\n3. [GitHub MCP] Calling 'search_repositories'...")
-            gh_res = await client.github.search_repositories("octocat/Hello-World", per_page=1)
-            items = gh_res.get("items", []) if isinstance(gh_res, dict) else gh_res
-            if items:
-                print(f"   Found remote repo: {items[0].get('full_name')} ({items[0].get('html_url')})")
-
-        print("\n" + "=" * 60)
-        print("Unified MCP Client Closed Cleanly.")
-        print("=" * 60)
-
-    asyncio.run(demo())

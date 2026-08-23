@@ -51,6 +51,36 @@ class Settings(BaseSettings):
         description="Default GitHub repository name",
     )
 
+    # Notification & Chat Integrations
+    slack_bot_token: Optional[str] = Field(
+        default=None,
+        description="Slack Bot User OAuth Token for Slack MCP Server (xoxb-...)",
+    )
+    slack_team_id: Optional[str] = Field(
+        default=None,
+        description="Slack Workspace Team ID (T...)",
+    )
+    slack_channel_id: Optional[str] = Field(
+        default=None,
+        description="Default Slack Channel ID to post notifications",
+    )
+    slack_webhook_url: Optional[str] = Field(
+        default=None,
+        description="Slack Incoming Webhook URL",
+    )
+    discord_webhook_url: Optional[str] = Field(
+        default=None,
+        description="Discord Channel Incoming Webhook URL",
+    )
+    telegram_bot_token: Optional[str] = Field(
+        default=None,
+        description="Telegram Bot API Token",
+    )
+    telegram_chat_id: Optional[str] = Field(
+        default=None,
+        description="Telegram Chat/Channel ID",
+    )
+
     # Server Settings
     api_host: str = Field(default="0.0.0.0", description="FastAPI host")
     api_port: int = Field(default=8000, description="FastAPI port")
