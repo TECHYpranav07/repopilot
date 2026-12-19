@@ -18,9 +18,9 @@ class Settings(BaseSettings):
     )
 
     # LLM Settings
-    llm_provider: Literal["openai", "anthropic", "google", "ollama"] = Field(
-        default="openai",
-        description="LLM provider name (openai, anthropic, google, ollama)",
+    llm_provider: Literal["openai", "anthropic", "google", "ollama", "copilot"] = Field(
+        default="copilot",
+        description="LLM provider name (openai, anthropic, google, ollama, copilot)",
     )
     llm_model: str = Field(
         default="gpt-4o",

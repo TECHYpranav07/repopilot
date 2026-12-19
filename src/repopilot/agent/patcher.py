@@ -2,7 +2,7 @@
 Safe Unified Diff Parser and Applier for RepoPilot.
 
 Applies unified diff patches to files strictly within the isolated workspace,
-enforcing path security boundaries and atomic file modifications.
+enforcing path security boundaries, fuzzy context-matching, and atomic file modifications.
 """
 
 import re
@@ -23,12 +23,16 @@ class PatchApplicationError(Exception):
 def extract_file_diffs(patch_text: str) -> List[Tuple[str, str]]:
     """
     Splits a multi-file unified diff string into individual (file_path, diff_content) tuples.
+    Tolerates optional leading whitespace and markdown fences.
     """
     file_diffs: List[Tuple[str, str]] = []
     
     # Pattern to match diff file headers: --- a/path/file.py or --- path/file.py
-    # and +++ b/path/file.py or +++ path/file.py
-    diff_pattern = re.compile(r"^--- (?:a/)?([^\r\n]+)\r?\n\+\+\+ (?:b/)?([^\r\n]+)", re.MULTILINE)
+    # and +++ b/path/file.py or +++ path/file.py, permitting optional leading whitespace
+    diff_pattern = re.compile(
+        r"^\s*--- (?:a/)?([^\r\n]+)\r?\n\s*\+\+\+ (?:b/)?([^\r\n]+)",
+        re.MULTILINE,
+    )
     
     matches = list(diff_pattern.finditer(patch_text))
     if not matches:
@@ -44,76 +48,123 @@ def extract_file_diffs(patch_text: str) -> List[Tuple[str, str]]:
     return file_diffs
 
 
+def find_best_match(
+    modified_lines: List[str],
+    old_chunk: List[str],
+    old_start: int,
+) -> Tuple[int, int]:
+    """
+    Finds the best matching position for old_chunk in modified_lines.
+    Uses fuzzy context matching anchored around old_start.
+    """
+    stripped_old = [l.rstrip() for l in old_chunk]
+    
+    # Strip leading and trailing empty lines from old_chunk to avoid newline mismatch
+    while stripped_old and stripped_old[0] == "":
+        stripped_old.pop(0)
+
+    while stripped_old and stripped_old[-1] == "":
+        stripped_old.pop()
+    
+    if not stripped_old:
+        return min(len(modified_lines), max(0, old_start - 1)), 0
+
+    n = len(stripped_old)
+    target_idx = max(0, old_start - 1)
+    best_pos = -1
+    best_score = -1
+    
+    for i in range(len(modified_lines) - n + 1):
+        window = [modified_lines[i + j].rstrip() for j in range(n)]
+        matches = sum(1 for w, s in zip(window, stripped_old) if w == s)
+        if matches == n:
+            dist = abs(i - target_idx)
+            score = 10000 - dist
+            if score > best_score:
+                best_score = score
+                best_pos = i
+        elif matches > n // 2 and matches > (best_score if best_score < 10000 else 0):
+            best_pos = i
+            best_score = matches
+
+    if best_pos != -1:
+        return best_pos, n
+
+    return min(len(modified_lines), max(0, old_start - 1)), 0
+
+
 def apply_single_file_diff(file_content: str, diff_chunk: str) -> str:
     """
     Applies a single unified diff chunk to the original file content string.
+    Uses context-based fuzzy anchoring and applies hunks from bottom to top.
     """
     lines = file_content.splitlines(keepends=True)
     if not lines and file_content:
         lines = [file_content]
-
-    # Split into lines
-    diff_lines = diff_chunk.splitlines()
     
-    # Extract chunks starting with @@
-    hunk_regex = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+    hunk_regex = re.compile(
+        r"^\s*@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@[^\r\n]*",
+        re.MULTILINE,
+    )
+    hunk_matches = list(hunk_regex.finditer(diff_chunk))
     
-    new_lines: List[str] = []
-    src_idx = 0
-    in_hunk = False
+    if not hunk_matches:
+        return file_content
 
-    i = 0
-    while i < len(diff_lines):
-        line = diff_lines[i]
-        hunk_match = hunk_regex.match(line)
-
-        if hunk_match:
-            in_hunk = True
-            old_start = int(hunk_match.group(1))
-            
-            # Copy everything up to hunk start (1-indexed)
-            target_start = max(0, old_start - 1)
-            while src_idx < target_start and src_idx < len(lines):
-                new_lines.append(lines[src_idx])
-                src_idx += 1
-
-            i += 1
-            continue
-
-        if in_hunk:
-            if line.startswith("---") or line.startswith("+++"):
-                i += 1
+    hunks_to_apply = []
+    for i, match in enumerate(hunk_matches):
+        old_start = int(match.group(1))
+        hunk_start = match.end()
+        hunk_end = hunk_matches[i + 1].start() if i + 1 < len(hunk_matches) else len(diff_chunk)
+        hunk_body = diff_chunk[hunk_start:hunk_end]
+        
+        old_chunk_lines: List[str] = []
+        new_chunk_lines: List[str] = []
+        
+        for line in hunk_body.splitlines():
+            if not line:
+                old_chunk_lines.append("\n")
+                new_chunk_lines.append("\n")
                 continue
-
-            if line.startswith(" "):
-                # Unchanged context line
-                if src_idx < len(lines):
-                    new_lines.append(lines[src_idx])
-                    src_idx += 1
-                else:
-                    new_lines.append(line[1:] + "\n")
-            elif line.startswith("-"):
-                # Deleted line from source
-                src_idx += 1
-            elif line.startswith("+"):
-                # Added line to destination
-                new_lines.append(line[1:] + "\n")
-            elif line.startswith("\\"):
-                # No newline at end of file indicator
+            prefix = line[0]
+            content = line[1:] + "\n"
+            if prefix == " ":
+                old_chunk_lines.append(content)
+                new_chunk_lines.append(content)
+            elif prefix == "-":
+                old_chunk_lines.append(content)
+            elif prefix == "+":
+                new_chunk_lines.append(content)
+            elif prefix == "\\":
                 pass
             else:
-                # End of hunk or unexpected line
-                in_hunk = False
-                continue
+                # Untagged lines inside additions (e.g. multi-line strings or docstrings)
+                new_chunk_lines.append(line + "\n")
+        
+        hunks_to_apply.append((old_start, old_chunk_lines, new_chunk_lines))
 
-        i += 1
+    # Match hunks against file lines
+    planned_edits = []
+    for old_start, old_chunk, new_chunk in hunks_to_apply:
+        pos, match_len = find_best_match(lines, old_chunk, old_start)
+        cleaned_new = list(new_chunk)
+        while cleaned_new and cleaned_new[0] == "\n" and len(cleaned_new) > 1:
+            cleaned_new.pop(0)
+        planned_edits.append((pos, match_len, cleaned_new))
 
-    # Copy any remaining source lines after all hunks
-    while src_idx < len(lines):
-        new_lines.append(lines[src_idx])
-        src_idx += 1
+    # Sort edits descending by pos so replacing later lines doesn't affect earlier offsets
+    planned_edits.sort(key=lambda x: x[0], reverse=True)
 
-    return "".join(new_lines)
+    modified_lines = list(lines)
+    for pos, match_len, new_chunk in planned_edits:
+        if pos >= len(modified_lines):
+            if modified_lines and not modified_lines[-1].endswith("\n"):
+                modified_lines[-1] += "\n"
+            modified_lines.extend(new_chunk)
+        else:
+            modified_lines[pos : pos + match_len] = new_chunk
+
+    return "".join(modified_lines)
 
 
 def apply_unified_diff(
@@ -138,7 +189,6 @@ def apply_unified_diff(
     file_diffs = extract_file_diffs(patch_text)
 
     if not file_diffs:
-        # Check if patch is in a simple SEARCH/REPLACE format
         raise PatchApplicationError("No valid unified diff headers found in proposed patch.")
 
     modified_files: List[str] = []
